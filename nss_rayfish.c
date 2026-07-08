@@ -65,8 +65,11 @@
 #define RAYFISH_TLD         ".ray"
 #define RAYFISH_TLD_LEN     4
 
-#define DNS_MAX_PACKET      512
+#define DNS_MAX_PACKET      1232
 #define DNS_TIMEOUT_SEC     3
+#define DNS_RETRIES         2
+#define DNS_MAX_ADDRS       16
+#define DNS_MAX_CNAME_DEPTH 4
 
 /* ------------------------------------------------------------------ */
 /* DNS wire-format helpers                                            */
@@ -77,7 +80,8 @@
  * Returns the packet length on success, or -1 on error.
  */
 static int
-build_dns_query(const char *hostname, int qtype, uint8_t *buf, size_t buflen)
+build_dns_query(const char *hostname, int qtype, uint16_t qid,
+    uint8_t *buf, size_t buflen)
 {
     /*
      * DNS header: 12 bytes
@@ -92,10 +96,8 @@ build_dns_query(const char *hostname, int qtype, uint8_t *buf, size_t buflen)
         return (-1);
 
     memset(buf, 0, 12);
-    /* ID: use a random-ish value based on address of hostname + pid */
-    uint16_t id = (uint16_t)((uintptr_t)hostname & 0xFFFF) ^ (uint16_t)getpid();
-    buf[0] = (id >> 8) & 0xFF;
-    buf[1] = id & 0xFF;
+    buf[0] = (qid >> 8) & 0xFF;
+    buf[1] = qid & 0xFF;
     /* flags: standard recursive query */
     buf[2] = 0x01;  /* RD = 1 */
     buf[3] = 0x00;
@@ -132,18 +134,106 @@ build_dns_query(const char *hostname, int qtype, uint8_t *buf, size_t buflen)
     return ((int)off);
 }
 
+static int
+dns_skip_name(const uint8_t *pkt, size_t pktlen, size_t off, size_t *new_off)
+{
+    size_t i = off;
+    int loops = 0;
+
+    while (i < pktlen) {
+        uint8_t c = pkt[i];
+        if (c == 0) {
+            i++;
+            *new_off = i;
+            return (0);
+        }
+        if ((c & 0xC0) == 0xC0) {
+            if (i + 1 >= pktlen)
+                return (-1);
+            i += 2;
+            *new_off = i;
+            return (0);
+        }
+        if ((c & 0xC0) != 0 || c > 63)
+            return (-1);
+        i += (size_t)c + 1;
+        if (++loops > 128)
+            return (-1);
+    }
+
+    return (-1);
+}
+
+static int
+dns_expand_name(const uint8_t *pkt, size_t pktlen, size_t off,
+    char *out, size_t outlen)
+{
+    size_t i = off, o = 0;
+    int jumps = 0;
+
+    if (outlen == 0)
+        return (-1);
+
+    while (i < pktlen) {
+        uint8_t c = pkt[i];
+
+        if (c == 0) {
+            if (o == 0) {
+                if (outlen < 2)
+                    return (-1);
+                out[o++] = '.';
+            }
+            out[o] = '\0';
+            return (0);
+        }
+
+        if ((c & 0xC0) == 0xC0) {
+            size_t ptr;
+            if (i + 1 >= pktlen)
+                return (-1);
+            ptr = (size_t)(((c & 0x3f) << 8) | pkt[i + 1]);
+            if (ptr >= pktlen)
+                return (-1);
+            i = ptr;
+            if (++jumps > 32)
+                return (-1);
+            continue;
+        }
+
+        if ((c & 0xC0) != 0 || c > 63)
+            return (-1);
+        if (i + 1 + c > pktlen)
+            return (-1);
+        if (o != 0) {
+            if (o + 1 >= outlen)
+                return (-1);
+            out[o++] = '.';
+        }
+        if (o + c >= outlen)
+            return (-1);
+
+        memcpy(out + o, pkt + i + 1, c);
+        o += c;
+        i += (size_t)c + 1;
+    }
+
+    return (-1);
+}
+
 /*
  * Send a DNS query via UDP and read the response.
  * Returns the response length, or -1 on error.
  */
 static int
-send_dns_query(const uint8_t *qbuf, int qlen, uint8_t *rbuf, size_t rbuflen)
+send_dns_query(const uint8_t *qbuf, int qlen, uint8_t *rbuf, size_t rbuflen,
+    int *tc)
 {
-    struct sockaddr_in sa;
+    struct sockaddr_in sa, peer;
     int fd, ret;
-    fd_set fds;
+    socklen_t peerlen;
     struct timeval tv;
 
+    *tc = 0;
     memset(&sa, 0, sizeof(sa));
     sa.sin_family = AF_INET;
     sa.sin_port = htons(RAYFISH_DNS_PORT);
@@ -154,26 +244,33 @@ send_dns_query(const uint8_t *qbuf, int qlen, uint8_t *rbuf, size_t rbuflen)
     if (fd < 0)
         return (-1);
 
-    ret = (int)sendto(fd, qbuf, (socklen_t)qlen, 0,
-                      (struct sockaddr *)&sa, sizeof(sa));
-    if (ret < 0) {
-        close(fd);
-        return (-1);
-    }
-
-    FD_ZERO(&fds);
-    FD_SET(fd, &fds);
     tv.tv_sec = DNS_TIMEOUT_SEC;
     tv.tv_usec = 0;
+    (void)setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    (void)setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
 
-    ret = select(fd + 1, &fds, NULL, NULL, &tv);
-    if (ret <= 0) {
+    ret = (int)sendto(fd, qbuf, (socklen_t)qlen, 0,
+                      (struct sockaddr *)&sa, sizeof(sa));
+    if (ret != qlen) {
         close(fd);
         return (-1);
     }
 
-    ret = (int)recvfrom(fd, rbuf, rbuflen, 0, NULL, NULL);
+    peerlen = sizeof(peer);
+    ret = (int)recvfrom(fd, rbuf, rbuflen, 0,
+                        (struct sockaddr *)&peer, &peerlen);
     close(fd);
+    if (ret < 12)
+        return (-1);
+
+    if (peerlen != sizeof(peer) || peer.sin_family != AF_INET ||
+        peer.sin_port != htons(RAYFISH_DNS_PORT) ||
+        peer.sin_addr.s_addr != sa.sin_addr.s_addr)
+        return (-1);
+
+    if ((rbuf[2] & 0x02) != 0)
+        *tc = 1;
+
     return (ret);
 }
 
@@ -186,91 +283,129 @@ send_dns_query(const uint8_t *qbuf, int qlen, uint8_t *rbuf, size_t rbuflen)
  * (4 for AF_INET, 16 for AF_INET6).
  */
 static int
-parse_dns_response(const uint8_t *rbuf, int rlen, int addrlen,
-                   void *addrs, int max_addrs)
+send_dns_query_tcp(const uint8_t *qbuf, int qlen, uint8_t *rbuf, size_t rbuflen)
 {
-    const uint8_t *p;
-    int ancount, i, n;
+    struct sockaddr_in sa;
+    struct timeval tv;
+    uint8_t lenbuf[2];
+    uint16_t msglen;
+    size_t got;
+    ssize_t n;
+    int fd;
+
+    memset(&sa, 0, sizeof(sa));
+    sa.sin_family = AF_INET;
+    sa.sin_port = htons(RAYFISH_DNS_PORT);
+    if (inet_pton(AF_INET, RAYFISH_DNS_SERVER, &sa.sin_addr) != 1)
+        return (-1);
+
+    fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0)
+        return (-1);
+
+    tv.tv_sec = DNS_TIMEOUT_SEC;
+    tv.tv_usec = 0;
+    (void)setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    (void)setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+
+    if (connect(fd, (struct sockaddr *)&sa, sizeof(sa)) < 0) {
+        close(fd);
+        return (-1);
+    }
+
+    lenbuf[0] = (uint8_t)((qlen >> 8) & 0xff);
+    lenbuf[1] = (uint8_t)(qlen & 0xff);
+    if (send(fd, lenbuf, sizeof(lenbuf), 0) != (ssize_t)sizeof(lenbuf) ||
+        send(fd, qbuf, (size_t)qlen, 0) != (ssize_t)qlen) {
+        close(fd);
+        return (-1);
+    }
+
+    n = recv(fd, lenbuf, sizeof(lenbuf), MSG_WAITALL);
+    if (n != (ssize_t)sizeof(lenbuf)) {
+        close(fd);
+        return (-1);
+    }
+
+    msglen = (uint16_t)((lenbuf[0] << 8) | lenbuf[1]);
+    if (msglen < 12 || msglen > rbuflen) {
+        close(fd);
+        return (-1);
+    }
+
+    got = 0;
+    while (got < msglen) {
+        n = recv(fd, rbuf + got, msglen - got, 0);
+        if (n <= 0) {
+            close(fd);
+            return (-1);
+        }
+        got += (size_t)n;
+    }
+
+    close(fd);
+    return ((int)got);
+}
+
+static int
+parse_dns_response(const uint8_t *rbuf, int rlen, uint16_t qid,
+    int qtype, int addrlen, void *addrs, int max_addrs,
+    char *cname, size_t cnamelen)
+{
+    size_t off;
+    int qdcount, ancount, i, n;
 
     if (rlen < 12)
         return (-1);
-
-    /* Check that the response has the QR bit set (0x8000) */
+    if ((((uint16_t)rbuf[0] << 8) | rbuf[1]) != qid)
+        return (-1);
     if ((rbuf[2] & 0x80) == 0)
         return (-1);
-
-    /* Check rcode in flags low byte */
     if ((rbuf[3] & 0x0F) != 0)
         return (-1);
 
-    ancount = (rbuf[6] << 8) | rbuf[7];
-    if (ancount < 0)
-        return (-1);
+    qdcount = ((int)rbuf[4] << 8) | rbuf[5];
+    ancount = ((int)rbuf[6] << 8) | rbuf[7];
+    off = 12;
 
-    /* Skip the question section (after the header) */
-    p = rbuf + 12;
-    /* Skip the question name (sequence of labels) */
-    for (i = 0; (size_t)(p - rbuf) < (size_t)rlen && *p != 0; ) {
-        if ((*p & 0xC0) == 0xC0) {
-            /* Compression pointer: skip 2 bytes */
-            p += 2;
-            break;
-        }
-        p += 1 + *p;
+    for (i = 0; i < qdcount; i++) {
+        if (dns_skip_name(rbuf, (size_t)rlen, off, &off) != 0)
+            return (-1);
+        if (off + 4 > (size_t)rlen)
+            return (-1);
+        off += 4;
     }
-    if ((size_t)(p - rbuf) >= (size_t)rlen)
-        return (-1);
-    p++; /* skip the root label */
-    /* Skip QTYPE and QCLASS (4 bytes) */
-    p += 4;
 
-    /* Now parse answer records */
+    if (cname != NULL && cnamelen > 0)
+        cname[0] = '\0';
+
     n = 0;
     for (i = 0; i < ancount; i++) {
-        const uint8_t *rr;
+        int type, class_, rdlen;
 
-        if ((size_t)(p - rbuf) >= (size_t)rlen)
+        if (dns_skip_name(rbuf, (size_t)rlen, off, &off) != 0)
+            break;
+        if (off + 10 > (size_t)rlen)
             break;
 
-        /* Skip the name (could be compressed) */
-        rr = p;
-        while ((size_t)(rr - rbuf) < (size_t)rlen) {
-            if (*rr == 0) {
-                rr++;
-                break;
-            }
-            if ((*rr & 0xC0) == 0xC0) {
-                rr += 2;
-                break;
-            }
-            rr += 1 + *rr;
-        }
-        if ((size_t)(rr - rbuf) >= (size_t)rlen)
-            break;
-        p = rr;
+        type = ((int)rbuf[off] << 8) | rbuf[off + 1];
+        class_ = ((int)rbuf[off + 2] << 8) | rbuf[off + 3];
+        rdlen = ((int)rbuf[off + 8] << 8) | rbuf[off + 9];
+        off += 10;
 
-        /* We need at least TYPE(2) + CLASS(2) + TTL(4) + RDLENGTH(2) */
-        if ((size_t)(p + 10 - rbuf) > (size_t)rlen)
+        if (off + (size_t)rdlen > (size_t)rlen)
             break;
 
-        int type  = (p[0] << 8) | p[1];
-        int rdlen = (p[8] << 8) | p[9];
-        p += 10;
-
-        if ((size_t)(p + rdlen - rbuf) > (size_t)rlen)
-            break;
-
-        if (n < max_addrs) {
-            if (addrlen == 4 && type == T_A && rdlen == 4) {
-                memcpy((uint8_t *)addrs + (size_t)n * addrlen, p, 4);
-                n++;
-            } else if (addrlen == 16 && type == T_AAAA && rdlen == 16) {
-                memcpy((uint8_t *)addrs + (size_t)n * addrlen, p, 16);
-                n++;
-            }
+        if (class_ == C_IN && type == qtype && rdlen == addrlen && n < max_addrs) {
+            memcpy((uint8_t *)addrs + (size_t)n * (size_t)addrlen,
+                rbuf + off, (size_t)addrlen);
+            n++;
+        } else if (class_ == C_IN && type == T_CNAME && cname != NULL &&
+            cnamelen > 1 && cname[0] == '\0') {
+            (void)dns_expand_name(rbuf, (size_t)rlen, off, cname, cnamelen);
         }
 
-        p += rdlen;
+        off += (size_t)rdlen;
     }
 
     return (n);
@@ -279,6 +414,80 @@ parse_dns_response(const uint8_t *rbuf, int rlen, int addrlen,
 /* ------------------------------------------------------------------ */
 /* Core resolution logic                                              */
 /* ------------------------------------------------------------------ */
+
+static int
+resolve_rayfish_addresses(const char *name, int af, uint8_t *addrs,
+    int max_addrs, int *naddrs, int *h_errnop)
+{
+    char current[MAXDNAME];
+    char cname[MAXDNAME];
+    uint8_t qbuf[DNS_MAX_PACKET];
+    uint8_t rbuf[DNS_MAX_PACKET];
+    size_t nlen;
+    int qlen, rlen, tries, tc;
+    uint16_t qid;
+    int qtype, addrlen;
+    int depth;
+
+    qtype = (af == AF_INET6) ? T_AAAA : T_A;
+    addrlen = (af == AF_INET6) ? 16 : 4;
+
+    nlen = strlen(name);
+    if (nlen == 0 || nlen >= sizeof(current)) {
+        *h_errnop = NETDB_INTERNAL;
+        return (NS_UNAVAIL);
+    }
+    memcpy(current, name, nlen + 1);
+    if (nlen > 0 && current[nlen - 1] == '.')
+        current[nlen - 1] = '\0';
+
+    for (depth = 0; depth <= DNS_MAX_CNAME_DEPTH; depth++) {
+        for (tries = 0; tries < DNS_RETRIES; tries++) {
+            qid = (uint16_t)arc4random();
+            qlen = build_dns_query(current, qtype, qid, qbuf, sizeof(qbuf));
+            if (qlen < 0) {
+                *h_errnop = NETDB_INTERNAL;
+                return (NS_UNAVAIL);
+            }
+
+            rlen = send_dns_query(qbuf, qlen, rbuf, sizeof(rbuf), &tc);
+            if (rlen < 0)
+                continue;
+
+            *naddrs = parse_dns_response(rbuf, rlen, qid, qtype, addrlen,
+                addrs, max_addrs, cname, sizeof(cname));
+            if (*naddrs > 0)
+                return (NS_SUCCESS);
+            if (*naddrs == 0)
+                break;
+
+            if (tc != 0) {
+                rlen = send_dns_query_tcp(qbuf, qlen, rbuf, sizeof(rbuf));
+                if (rlen > 0) {
+                    *naddrs = parse_dns_response(rbuf, rlen, qid, qtype, addrlen,
+                        addrs, max_addrs, cname, sizeof(cname));
+                    if (*naddrs > 0)
+                        return (NS_SUCCESS);
+                    if (*naddrs == 0)
+                        break;
+                }
+            }
+        }
+
+        if (cname[0] == '\0') {
+            *h_errnop = HOST_NOT_FOUND;
+            return (NS_NOTFOUND);
+        }
+        if (strlen(cname) >= sizeof(current)) {
+            *h_errnop = NETDB_INTERNAL;
+            return (NS_UNAVAIL);
+        }
+        strlcpy(current, cname, sizeof(current));
+    }
+
+    *h_errnop = HOST_NOT_FOUND;
+    return (NS_NOTFOUND);
+}
 
 /*
  * Check if the hostname ends with .ray (case-insensitive).
@@ -316,52 +525,22 @@ static int
 resolve_rayfish(const char *name, int af, struct hostent *hp,
                 char *buf, size_t buflen, int *h_errnop)
 {
-    char qname[MAXDNAME];
-    size_t nlen;
-    uint8_t qbuf[DNS_MAX_PACKET];
-    uint8_t rbuf[DNS_MAX_PACKET];
-    uint8_t addrs[16 * 16]; /* max 16 addresses */
-    int qlen, rlen, naddrs, addrlen, i;
+    uint8_t addrs[DNS_MAX_ADDRS * 16];
+    int naddrs, addrlen, i, status;
     char *p, **addrptr, **aliasptr;
     size_t remaining;
-    int nptr;
 
     if (!is_rayfish_domain(name)) {
         *h_errnop = HOST_NOT_FOUND;
         return (NS_NOTFOUND);
     }
 
-    /* Normalize absolute names by trimming final dot for wire encoding. */
-    nlen = strlen(name);
-    if (nlen >= sizeof(qname)) {
-        *h_errnop = NETDB_INTERNAL;
-        return (NS_UNAVAIL);
-    }
-    memcpy(qname, name, nlen + 1);
-    if (nlen > 0 && qname[nlen - 1] == '.')
-        qname[nlen - 1] = '\0';
-
     addrlen = (af == AF_INET6) ? 16 : 4;
-    int qtype = (af == AF_INET6) ? T_AAAA : T_A;
 
-    qlen = build_dns_query(qname, qtype, qbuf, sizeof(qbuf));
-    if (qlen < 0) {
-        *h_errnop = NETDB_INTERNAL;
-        return (NS_UNAVAIL);
-    }
-
-    rlen = send_dns_query(qbuf, qlen, rbuf, sizeof(rbuf));
-    if (rlen < 0) {
-        *h_errnop = TRY_AGAIN;
-        return (NS_TRYAGAIN);
-    }
-
-    naddrs = parse_dns_response(rbuf, rlen, addrlen, addrs,
-                                sizeof(addrs) / addrlen);
-    if (naddrs <= 0) {
-        *h_errnop = HOST_NOT_FOUND;
-        return (NS_NOTFOUND);
-    }
+    status = resolve_rayfish_addresses(name, af, addrs, DNS_MAX_ADDRS,
+        &naddrs, h_errnop);
+    if (status != NS_SUCCESS)
+        return (status);
 
     /*
      * Now we need to pack the result into the caller-provided buffer.
@@ -377,9 +556,6 @@ resolve_rayfish(const char *name, int af, struct hostent *hp,
     p = buf;
     remaining = buflen;
 
-    /* Number of pointers needed: h_addr_list (naddrs+1) + h_aliases (1) */
-    nptr = naddrs + 1 + 1;  /* addr_list + aliases */
-
     /* Align and allocate pointer array */
     {
         uintptr_t misalign = (uintptr_t)p & align;
@@ -392,7 +568,7 @@ resolve_rayfish(const char *name, int af, struct hostent *hp,
         }
     }
 
-    size_t ptrsize = (size_t)nptr * sizeof(char *);
+    size_t ptrsize = (size_t)(naddrs + 2) * sizeof(char *);
     if (ptrsize > remaining)
         goto erange;
     addrptr = (char **)p;
@@ -421,6 +597,14 @@ resolve_rayfish(const char *name, int af, struct hostent *hp,
     addrptr[naddrs] = NULL;
     p += addrsize;
     remaining -= addrsize;
+
+    if (((uintptr_t)p & align) != 0) {
+        size_t skip = sizeof(void *) - ((uintptr_t)p & align);
+        if (skip > remaining)
+            goto erange;
+        p += skip;
+        remaining -= skip;
+    }
 
     /* h_aliases: just an empty list */
     aliasptr = (char **)p;
@@ -467,32 +651,35 @@ static int
 nss_rayfish_gethostbyname2_r(void *retval, void *mdata __unused, va_list ap)
 {
     const char *name;
-    int af, h_errnop;
+    int af, herr, status;
+    int *ret_errnop, *h_errnop;
     struct hostent *hp, **result;
     char *buf;
     size_t buflen;
-    int status;
 
     name = va_arg(ap, const char *);
     af = va_arg(ap, int);
     hp = va_arg(ap, struct hostent *);
     buf = va_arg(ap, char *);
     buflen = va_arg(ap, size_t);
-    /* skip ret_errno */
-    (void)va_arg(ap, int);
-    h_errnop = va_arg(ap, int);
+    ret_errnop = va_arg(ap, int *);
+    h_errnop = va_arg(ap, int *);
 
     result = (struct hostent **)retval;
     *result = NULL;
 
-    if (!is_rayfish_domain(name)) {
-        /* Not our domain; let the next source handle it */
+    if (!is_rayfish_domain(name))
         return (NS_NOTFOUND);
-    }
 
-    status = resolve_rayfish(name, af, hp, buf, buflen, &h_errnop);
+    herr = NETDB_INTERNAL;
+    status = resolve_rayfish(name, af, hp, buf, buflen, &herr);
     if (status == NS_SUCCESS)
         *result = hp;
+
+    if (ret_errnop != NULL)
+        *ret_errnop = (status == NS_RETURN) ? ERANGE : 0;
+    if (h_errnop != NULL)
+        *h_errnop = herr;
 
     return (status);
 }
@@ -507,25 +694,28 @@ static int
 nss_rayfish_gethostbyaddr_r(void *retval, void *mdata __unused, va_list ap)
 {
     void *addr __unused;
-    int af __unused, len __unused, ret_errno __unused, h_errnop __unused;
+    socklen_t len __unused;
+    int af __unused;
+    int *ret_errnop, *h_errnop;
     struct hostent *hp __unused, **result;
     char *buf __unused;
     size_t buflen __unused;
 
-    /* Skip parameters but don't use them — we're punting */
     addr = va_arg(ap, void *);
     len = va_arg(ap, socklen_t);
     af = va_arg(ap, int);
     hp = va_arg(ap, struct hostent *);
     buf = va_arg(ap, char *);
     buflen = va_arg(ap, size_t);
-    ret_errno = va_arg(ap, int);
-    h_errnop = va_arg(ap, int);
+    ret_errnop = va_arg(ap, int *);
+    h_errnop = va_arg(ap, int *);
 
     result = (struct hostent **)retval;
     *result = NULL;
-
-    /* Reverse lookups: pass through to next source */
+    if (ret_errnop != NULL)
+        *ret_errnop = 0;
+    if (h_errnop != NULL)
+        *h_errnop = HOST_NOT_FOUND;
     return (NS_NOTFOUND);
 }
 
@@ -536,19 +726,64 @@ nss_rayfish_gethostbyaddr_r(void *retval, void *mdata __unused, va_list ap)
  *          struct addrinfo **result
  */
 static int
+append_addrinfo_nodes(struct addrinfo **head, struct addrinfo **tail,
+    const uint8_t *addrs, int naddrs, int af, const struct addrinfo *pai)
+{
+    int i;
+
+    for (i = 0; i < naddrs; i++) {
+        struct addrinfo *ai;
+
+        if (af == AF_INET6) {
+            struct sockaddr_in6 *sin6;
+            ai = calloc(1, sizeof(*ai) + sizeof(*sin6));
+            if (ai == NULL)
+                return (-1);
+            sin6 = (struct sockaddr_in6 *)(ai + 1);
+            sin6->sin6_len = sizeof(*sin6);
+            sin6->sin6_family = AF_INET6;
+            memcpy(&sin6->sin6_addr, addrs + (size_t)i * 16, 16);
+            ai->ai_family = AF_INET6;
+            ai->ai_addrlen = sizeof(*sin6);
+            ai->ai_addr = (struct sockaddr *)sin6;
+        } else {
+            struct sockaddr_in *sin;
+            ai = calloc(1, sizeof(*ai) + sizeof(*sin));
+            if (ai == NULL)
+                return (-1);
+            sin = (struct sockaddr_in *)(ai + 1);
+            sin->sin_len = sizeof(*sin);
+            sin->sin_family = AF_INET;
+            memcpy(&sin->sin_addr, addrs + (size_t)i * 4, 4);
+            ai->ai_family = AF_INET;
+            ai->ai_addrlen = sizeof(*sin);
+            ai->ai_addr = (struct sockaddr *)sin;
+        }
+
+        if (pai != NULL) {
+            ai->ai_flags = pai->ai_flags;
+            ai->ai_socktype = pai->ai_socktype;
+            ai->ai_protocol = pai->ai_protocol;
+        }
+
+        if (*tail != NULL)
+            (*tail)->ai_next = ai;
+        else
+            *head = ai;
+        *tail = ai;
+    }
+
+    return (0);
+}
+
+static int
 nss_rayfish_getaddrinfo(void *retval, void *mdata __unused, va_list ap)
 {
     const char *name;
-    char qname[MAXDNAME];
-    size_t nlen;
     const struct addrinfo *pai;
-    struct addrinfo **result, *ai, *prev;
-    int af, naddrs, addrlen, i;
-    uint8_t addrs[16 * 16];
-    uint8_t qbuf[DNS_MAX_PACKET], rbuf[DNS_MAX_PACKET];
-    int qlen, rlen;
-    struct sockaddr_in *sin;
-    struct sockaddr_in6 *sin6;
+    struct addrinfo **result, *head, *tail, *cur;
+    uint8_t addrs[DNS_MAX_ADDRS * 16];
+    int naddrs, herr, status;
 
     name = va_arg(ap, const char *);
     pai = va_arg(ap, const struct addrinfo *);
@@ -558,88 +793,59 @@ nss_rayfish_getaddrinfo(void *retval, void *mdata __unused, va_list ap)
     if (!is_rayfish_domain(name))
         return (NS_NOTFOUND);
 
-    /* Normalize absolute names by trimming final dot for wire encoding. */
-    nlen = strlen(name);
-    if (nlen >= sizeof(qname))
-        return (NS_UNAVAIL);
-    memcpy(qname, name, nlen + 1);
-    if (nlen > 0 && qname[nlen - 1] == '.')
-        qname[nlen - 1] = '\0';
+    head = NULL;
+    tail = NULL;
 
-    /* If pai specifies a family, use it; otherwise try both starting with
-     * AF_INET6 (if pai says AI_ALL or AI_UNSPEC, we'll try both). */
-    if (pai != NULL && pai->ai_family != AF_UNSPEC)
-        af = pai->ai_family;
-    else
-        af = AF_INET;  /* default to v4 for simplicity */
-
-    /* Try the specified AF first */
-    addrlen = (af == AF_INET6) ? 16 : 4;
-    int qtype = (af == AF_INET6) ? T_AAAA : T_A;
-
-    qlen = build_dns_query(qname, qtype, qbuf, sizeof(qbuf));
-    if (qlen < 0)
-        return (NS_UNAVAIL);
-
-    rlen = send_dns_query(qbuf, qlen, rbuf, sizeof(rbuf));
-    if (rlen < 0)
-        return (NS_TRYAGAIN);
-
-    naddrs = parse_dns_response(rbuf, rlen, addrlen, addrs,
-                                sizeof(addrs) / addrlen);
-    if (naddrs <= 0)
-        return (NS_NOTFOUND);
-
-    prev = NULL;
-    for (i = 0; i < naddrs; i++) {
-        ai = (struct addrinfo *)calloc(1, sizeof(struct addrinfo));
-        if (ai == NULL)
+    if (pai != NULL && pai->ai_family == AF_INET6) {
+        status = resolve_rayfish_addresses(name, AF_INET6, addrs,
+            DNS_MAX_ADDRS, &naddrs, &herr);
+        if (status != NS_SUCCESS)
+            return (status);
+        if (append_addrinfo_nodes(&head, &tail, addrs, naddrs,
+            AF_INET6, pai) != 0)
             goto fail;
-        if (af == AF_INET6) {
-            sin6 = (struct sockaddr_in6 *)calloc(1, sizeof(*sin6));
-            if (sin6 == NULL) {
-                free(ai);
+    } else if (pai != NULL && pai->ai_family == AF_INET) {
+        status = resolve_rayfish_addresses(name, AF_INET, addrs,
+            DNS_MAX_ADDRS, &naddrs, &herr);
+        if (status != NS_SUCCESS)
+            return (status);
+        if (append_addrinfo_nodes(&head, &tail, addrs, naddrs,
+            AF_INET, pai) != 0)
+            goto fail;
+    } else {
+        status = resolve_rayfish_addresses(name, AF_INET6, addrs,
+            DNS_MAX_ADDRS, &naddrs, &herr);
+        if (status == NS_SUCCESS) {
+            if (append_addrinfo_nodes(&head, &tail, addrs, naddrs,
+                AF_INET6, pai) != 0)
                 goto fail;
-            }
-            sin6->sin6_len = sizeof(*sin6);
-            sin6->sin6_family = AF_INET6;
-            memcpy(&sin6->sin6_addr, (uint8_t *)addrs + (size_t)i * 16, 16);
-            ai->ai_family = AF_INET6;
-            ai->ai_addrlen = sizeof(*sin6);
-            ai->ai_addr = (struct sockaddr *)sin6;
-        } else {
-            sin = (struct sockaddr_in *)calloc(1, sizeof(*sin));
-            if (sin == NULL) {
-                free(ai);
-                goto fail;
-            }
-            sin->sin_len = sizeof(*sin);
-            sin->sin_family = AF_INET;
-            memcpy(&sin->sin_addr, (uint8_t *)addrs + (size_t)i * 4, 4);
-            ai->ai_family = AF_INET;
-            ai->ai_addrlen = sizeof(*sin);
-            ai->ai_addr = (struct sockaddr *)sin;
+        } else if (status != NS_NOTFOUND) {
+            goto fail;
         }
-        ai->ai_socktype = (pai != NULL) ? pai->ai_socktype : SOCK_STREAM;
-        ai->ai_protocol = (pai != NULL) ? pai->ai_protocol : 0;
 
-        if (prev != NULL)
-            prev->ai_next = ai;
-        else
-            *result = ai;
-        prev = ai;
+        status = resolve_rayfish_addresses(name, AF_INET, addrs,
+            DNS_MAX_ADDRS, &naddrs, &herr);
+        if (status == NS_SUCCESS) {
+            if (append_addrinfo_nodes(&head, &tail, addrs, naddrs,
+                AF_INET, pai) != 0)
+                goto fail;
+        } else if (status != NS_NOTFOUND) {
+            goto fail;
+        }
+
+        if (head == NULL)
+            return (NS_NOTFOUND);
     }
 
+    *result = head;
     return (NS_SUCCESS);
 
 fail:
-    /* Free partial list */
-    ai = *result;
-    while (ai != NULL) {
-        struct addrinfo *next = ai->ai_next;
-        free(ai->ai_addr);
-        free(ai);
-        ai = next;
+    cur = head;
+    while (cur != NULL) {
+        struct addrinfo *next = cur->ai_next;
+        free(cur);
+        cur = next;
     }
     *result = NULL;
     return (NS_UNAVAIL);
@@ -657,7 +863,7 @@ nss_rayfish_ghbyname(void *retval, void *mdata __unused, va_list ap)
     struct hostent *hp, **result;
     void *bufp;
     char *buf;
-    size_t buflen = 1024;
+    size_t buflen = 2048;
 
     name = va_arg(ap, const char *);
     af = va_arg(ap, int);
@@ -683,7 +889,8 @@ nss_rayfish_ghbyname(void *retval, void *mdata __unused, va_list ap)
     }
 
     *result = hp;
-    *errp = h_errnop;
+    if (errp != NULL)
+        *errp = h_errnop;
     return (status);
 }
 
@@ -710,8 +917,6 @@ nss_rayfish_ghbyaddr(void *retval, void *mdata __unused, va_list ap)
     return (NS_NOTFOUND);
 }
 
-/* ------------------------------------------------------------------ */
-/* Method table and registration                                      */
 /* ------------------------------------------------------------------ */
 /* Method table and registration                                      */
 /* ------------------------------------------------------------------ */
